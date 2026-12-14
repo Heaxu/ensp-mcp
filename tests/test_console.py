@@ -124,6 +124,27 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             await device.open(credentials=('', 'secret'))
         self.assertEqual(writer.sent[0], 'secret\r\n')
 
+    async def test_login_recovers_from_pager(self):
+        """上一次会话把设备留在 ---- More ---- 上时，登录要翻页回到提示符。"""
+        device = self.device([
+            'Password:', '---- More ----', '<Core-1>',
+            'screen-length 0 temporary\r\n<Core-1>',
+        ])
+        reader, writer = device.reader, device.writer
+        with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
+            await device.open(credentials=('', 'secret'))
+        self.assertEqual(writer.sent[:3], ['secret\r\n', ' ', 'screen-length 0 temporary\r\n'])
+        self.assertEqual(device.prompt.hostname, 'Core-1')
+
+    async def test_login_gives_up_on_endless_pager(self):
+        device = self.device(['---- More ----'] * 80)
+        reader, writer = device.reader, device.writer
+        with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
+            with self.assertRaises(console.ConsoleError) as raised:
+                await device.open()
+        self.assertEqual(raised.exception.code, 'login_timeout')
+        self.assertEqual(writer.sent.count(' '), console.MAX_PAGING_ANSWERS)
+
     async def test_first_password_change(self):
         device = self.device(['Username:', 'Password:', 'Password must be changed. Change password now? [Y/N]:', 'Old password:', 'New password:', 'Confirm password:', '<Core-1>', '<Core-1>'])
         reader, writer = device.reader, device.writer
