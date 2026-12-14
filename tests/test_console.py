@@ -72,14 +72,23 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         device = self.device(['Proceed? [Y/N]:', '\r\nDone\r\n<Core-1>'])
         writer = device.writer
         await device.send('reset counters', confirm='N')
-        self.assertIn('N\r\n', writer.sent)
+        self.assertEqual(writer.sent, ['reset counters\r', 'N\r'])
+
+    async def test_line_endings_never_contain_lf(self):
+        # eNSP console 会把 LF 当成对交互提示的独立回车，任何出站数据都不能带 LF
+        self.assertEqual(console.LINE_ENDING, '\r')
+        device = self.device(['Proceed? [Y/N]:', '\r\nDone\r\n<Core-1>'])
+        writer = device.writer
+        await device.send('reset counters', confirm='Y')
+        for payload in writer.sent:
+            self.assertNotIn('\n', payload)
 
     async def test_save_confirmation_filename_and_success(self):
         device = self.device(['Save? [Y/N]:', '\r\nPlease input the file name(*.cfg)[vrpcfg.zip]:', '\r\nInfo: Save the configuration successfully.\r\n<Core-1>'])
         writer = device.writer
         result = await device.save_config()
         self.assertIn('successfully', result)
-        self.assertEqual(writer.sent, ['save\r\n', 'Y\r\n', '\r\n'])
+        self.assertEqual(writer.sent, ['save\r', 'Y\r', '\r'])
 
     async def test_save_error_and_unconfirmed(self):
         for output, expected in [('Error: disk full', 'save_failed'), ('Nothing saved', 'save_unconfirmed')]:
@@ -93,7 +102,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         device.pending_changes = True
         writer = device.writer
         await device.save_config()
-        self.assertEqual(writer.sent[0], 'commit\r\n')
+        self.assertEqual(writer.sent[0], 'commit\r')
         self.assertFalse(device.pending_changes)
 
     async def test_stop_on_command_error(self):
@@ -114,7 +123,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = device.reader, device.writer
         with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
             await device.open(credentials=('admin', 'secret'))
-        self.assertEqual(writer.sent, ['admin\r\n', 'secret\r\n', 'screen-length 0 temporary\r\n'])
+        self.assertEqual(writer.sent, ['admin\r', 'secret\r', 'screen-length 0 temporary\r'])
         self.assertEqual(device.prompt.hostname, 'Core-1')
 
     async def test_password_only_login(self):
@@ -122,21 +131,21 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = device.reader, device.writer
         with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
             await device.open(credentials=('', 'secret'))
-        self.assertEqual(writer.sent[0], 'secret\r\n')
+        self.assertEqual(writer.sent[0], 'secret\r')
 
     async def test_first_password_change(self):
         device = self.device(['Username:', 'Password:', 'Password must be changed. Change password now? [Y/N]:', 'Old password:', 'New password:', 'Confirm password:', '<Core-1>', '<Core-1>'])
         reader, writer = device.reader, device.writer
         with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
             await device.open(credentials=('admin', 'old-secret'), new_password='new-secret')
-        self.assertEqual(writer.sent[:6], ['admin\r\n', 'old-secret\r\n', 'Y\r\n', 'old-secret\r\n', 'new-secret\r\n', 'new-secret\r\n'])
+        self.assertEqual(writer.sent[:6], ['admin\r', 'old-secret\r', 'Y\r', 'old-secret\r', 'new-secret\r', 'new-secret\r'])
 
     async def test_password_setup_without_old_password(self):
         device = self.device(['Please configure the login password\r\nEnter Password:', 'Confirm Password:', '<Core-1>', '<Core-1>'])
         reader, writer = device.reader, device.writer
         with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
             await device.open(new_password='new-secret')
-        self.assertEqual(writer.sent[:2], ['new-secret\r\n', 'new-secret\r\n'])
+        self.assertEqual(writer.sent[:2], ['new-secret\r', 'new-secret\r'])
 
     async def test_missing_auth_fails_without_paging_command(self):
         device = self.device(['Username:'])

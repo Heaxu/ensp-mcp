@@ -63,6 +63,12 @@ python -m pip install .\ensp_mcp-1.2.0-py3-none-any.whl
 `python -m ensp_mcp.doctor --topo lab.topo --strict-runtime`。运行测试：
 `python -B -m unittest discover -s tests -t . -v`。
 
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `ENSP_MCP_LINE_ENDING` | `\r` | 命令行的行尾。eNSP 的 console 会把 `\r\n` 里的 LF 当成一次独立回车，`save` 的 `(y/n)[n]:` 等交互提示会被立即用默认值回答，因此默认只发 CR。只有在确认目标设备不接受裸 CR 时才需要改。 |
+
 ## 典型流程
 
 ```

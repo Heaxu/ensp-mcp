@@ -9,7 +9,8 @@ VRP 和思科的差别都在这个模块里消化掉：
   不是 ``hostname#``。
 * 关分页是 ``screen-length 0 temporary``，不是 ``terminal length 0``。
 * 输出长了会停在 ``---- More ----`` 等空格，且用退格把这行擦掉。
-* ``save`` 之类的命令会追问 ``[Y/N]``，不回答就一直挂着。
+* ``save`` 之类的命令会追问 ``[Y/N]``，不回答就一直挂着。行尾只能发 CR，
+  带 LF 的话 eNSP console 会拿这个 LF 直接把提示按默认值答掉。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import asyncio
 import contextlib
 import difflib
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -27,6 +29,12 @@ import telnetlib3
 DEFAULT_HOST = "127.0.0.1"
 # 连接空闲这么久就回收，免得占着 eNSP 的 console
 IDLE_TIMEOUT = 300.0
+
+# eNSP 的 console 桥接会把命令结尾 "\r\n" 里的 LF 当成一次独立的回车：命令刚发出，
+# 交互提示（save 的 "(y/n)[n]:"、undo 的 "[Y/N]:" 等）就被这个 LF 用默认值回答掉了，
+# confirm 参数永远不会生效（表现为 save 永远存不上）。VRP 的行编辑器接受裸 CR 作为
+# 回车，所以统一只发 CR。个别设备若不接受裸 CR，可用环境变量覆盖。
+LINE_ENDING = os.environ.get("ENSP_MCP_LINE_ENDING", "\r")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _MORE_RE = re.compile(r"-{2,}\s*More\s*-{2,}")
@@ -222,7 +230,7 @@ class Console:
                 data = await asyncio.wait_for(self.reader.read(4096), min(0.5, max(0.001, deadline - time.monotonic())))
             except asyncio.TimeoutError:
                 if not buffer.strip() and wakeups < 3:
-                    self._write("\r\n")
+                    self._write(LINE_ENDING)
                     await self.writer.drain()
                     wakeups += 1
                 continue
@@ -278,7 +286,7 @@ class Console:
                 answers += 1
                 if answers > 16:
                     raise ConsoleError("设备登录交互次数过多，请手动检查。", "authentication_failed")
-                self._write(response + "\r\n")
+                self._write(response + LINE_ENDING)
                 await self.writer.drain()
                 buffer = ""
         raise ConsoleError("等待设备登录提示符超时。", "login_timeout")
@@ -311,7 +319,8 @@ class Console:
         hostname = self.prompt.hostname if self.prompt else None
         async def exchange():
             nonlocal raw
-            self._write(command + "\r\n")
+            # 行尾只发 CR，见 LINE_ENDING 的说明：带 LF 会让交互提示被自动跳过。
+            self._write(command + LINE_ENDING)
             await self.writer.drain()
             handled = 0
             while True:
@@ -324,10 +333,10 @@ class Console:
                 tail = clean_output(raw)
                 unseen = clean_output(raw[handled:])
                 if _CONFIRM_RE.search(unseen):
-                    self._write(confirm + "\r\n")
+                    self._write(confirm + LINE_ENDING)
                     handled = len(raw)
                 elif command.strip().lower() == "save" and _SAVE_FILENAME_RE.search(unseen):
-                    self._write("\r\n")
+                    self._write(LINE_ENDING)
                     handled = len(raw)
                 elif _USERNAME_RE.search(tail) or _PASSWORD_RE.search(tail):
                     raise ConsoleError("会话已返回登录状态，请重新连接。", "authentication_required")
