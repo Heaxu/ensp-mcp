@@ -8,7 +8,8 @@ VRP 和思科的差别都在这个模块里消化掉：
 * 提示符是 ``<主机名>``（用户视图）和 ``[主机名]``（系统视图、接口视图等），
   不是 ``hostname#``。
 * 关分页是 ``screen-length 0 temporary``，不是 ``terminal length 0``。
-* 输出长了会停在 ``---- More ----`` 等空格，且用退格把这行擦掉。
+* 输出长了会停在 ``---- More ----`` 等空格，且用退格把这行擦掉；登录时若上一次
+  会话把设备留在分页提示上，会自动翻页回到提示符。
 * ``save`` 之类的命令会追问 ``[Y/N]``，不回答就一直挂着。
 """
 
@@ -68,6 +69,8 @@ _REPEAT_PASSWORD_RE = re.compile(r"(?:confirm|repeat|reenter|re-enter)[^\r\n]*pa
 _OLD_PASSWORD_RE = re.compile(r"(?:old|current)[^\r\n]*password[^\r\n]*:\s*\Z", re.I)
 _SAVE_FILENAME_RE = re.compile(r"(?:file\s*name|filename)[^\r\n]*\[[^\r\n\]]+\]\s*:\s*\Z", re.I)
 MAX_OUTPUT = 8 * 1024 * 1024
+# 登录时设备若停在分页提示上，最多替它翻这么多页
+MAX_PAGING_ANSWERS = 64
 
 
 def validate_credentials(username: str = "", password: str = "", new_password: str = "") -> tuple[str, str] | None:
@@ -215,6 +218,7 @@ class Console:
         buffer = ""
         wakeups = 0
         answers = 0
+        pages = 0
         password_sent = False
         changing = False
         while time.monotonic() < deadline:
@@ -234,6 +238,17 @@ class Console:
                 raise ConsoleError("设备登录输出过长。", "output_limit")
             if _AUTH_FAILURE_RE.search(tail):
                 raise ConsoleError("设备拒绝登录，请检查凭据。", "authentication_failed")
+            if _MORE_RE.search(buffer):
+                # 上一次会话可能把设备留在分页提示上：回车只往下翻一行，永远到不了
+                # 提示符。clean_output 会把 "---- More ----" 删掉，所以这里看原始
+                # 回显，按分页器的下一页键（空格）翻页，直到出现真正的提示符。
+                pages += 1
+                if pages > MAX_PAGING_ANSWERS:
+                    raise ConsoleError("设备登录时一直停在分页提示，请手动检查。", "login_timeout")
+                self._write(" ")
+                await self.writer.drain()
+                buffer = ""
+                continue
             response = None
             if _CONFIRM_RE.search(tail):
                 if not (_CHANGE_RE.search(tail) or changing):
