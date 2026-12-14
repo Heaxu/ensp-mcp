@@ -83,6 +83,27 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         for payload in writer.sent:
             self.assertNotIn('\n', payload)
 
+    async def test_silence_logs_disabled_by_default(self):
+        device = self.device(['Username:', 'Password:', '<Core-1>', '<Core-1>'])
+        reader, writer = device.reader, device.writer
+        with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))):
+            await device.open(credentials=('admin', 'secret'))
+        self.assertFalse(console.SILENCE_CONSOLE_LOGS)
+        self.assertEqual(writer.sent, ['admin\r', 'secret\r', 'screen-length 0 temporary\r'])
+
+    async def test_silence_logs_when_enabled(self):
+        device = self.device(['Username:', 'Password:', '<Core-1>', '<Core-1>', '<Core-1>'])
+        reader, writer = device.reader, device.writer
+        with patch('ensp_mcp.console.telnetlib3.open_connection', new=AsyncMock(return_value=(reader, writer))), \
+                patch.object(console, 'SILENCE_CONSOLE_LOGS', True):
+            await device.open(credentials=('admin', 'secret'))
+        self.assertEqual(writer.sent[-1], 'undo terminal monitor\r')
+
+    async def test_silence_logs_tolerates_unsupported_command(self):
+        device = self.device(['Error: Unrecognized command\r\n<Core-1>'])
+        await device.silence_logs()
+        self.assertEqual(device.writer.sent, ['undo terminal monitor\r'])
+
     async def test_save_confirmation_filename_and_success(self):
         device = self.device(['Save? [Y/N]:', '\r\nPlease input the file name(*.cfg)[vrpcfg.zip]:', '\r\nInfo: Save the configuration successfully.\r\n<Core-1>'])
         writer = device.writer

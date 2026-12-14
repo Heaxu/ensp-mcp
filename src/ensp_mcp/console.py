@@ -36,6 +36,17 @@ IDLE_TIMEOUT = 300.0
 # 回车，所以统一只发 CR。个别设备若不接受裸 CR，可用环境变量覆盖。
 LINE_ENDING = os.environ.get("ENSP_MCP_LINE_ENDING", "\r")
 
+# 可选：连接后关闭 console 实时日志。默认关闭。
+# terminal monitor 是 console 全局状态：同一 console 的其它会话（包括 eNSP 图形
+# 界面）都会受影响，且断开连接后仍然保留，需要手动执行 terminal monitor 或重启
+# 设备才能恢复。因此不做默认行为，只在显式设置 ENSP_MCP_SILENCE_LOGS=1 时启用。
+SILENCE_CONSOLE_LOGS = os.environ.get("ENSP_MCP_SILENCE_LOGS", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _MORE_RE = re.compile(r"-{2,}\s*More\s*-{2,}")
 # <Huawei> 用户视图 / [Huawei] 系统视图 / [Huawei-GigabitEthernet0/0/1] 接口视图
@@ -211,6 +222,8 @@ class Console:
         try:
             await self._authenticate(credentials, new_password, max(timeout, 20.0))
             await self.disable_paging()
+            if SILENCE_CONSOLE_LOGS:
+                await self.silence_logs()
             self.last_used = time.monotonic()
         except BaseException:
             await self.close()
@@ -292,8 +305,28 @@ class Console:
         raise ConsoleError("等待设备登录提示符超时。", "login_timeout")
 
     async def disable_paging(self) -> None:
-        """关掉分页，后面读长输出就不用一直喂空格了。"""
+        """关掉分页，后面读长输出就不用一直喂空格了。
+
+        console 口上 ``screen-length 0 temporary`` 会报 "must be VTY"，属正常现象，
+        长输出仍靠 ---- More ---- 自动翻页兜底。
+        """
         await self.send("screen-length 0 temporary", timeout=6.0)
+
+    async def silence_logs(self) -> None:
+        """关掉 console 实时日志，避免日志插进命令输出打断提示符识别。
+
+        VRP 的日志是异步打印的，落在提示符后面时 ``send`` 等不到"以提示符结尾"
+        会一直读到超时；``save`` 的确认提示被日志遮挡时还可能直接失败。
+
+        注意：terminal monitor 是 console 全局状态，会影响同一 console 的其它
+        会话（包括 eNSP 图形界面），断开连接后仍然保留。需要恢复时执行
+        ``terminal monitor`` 或重启设备。因此默认不调用，只有设置
+        ``ENSP_MCP_SILENCE_LOGS=1`` 时由 :meth:`open` 触发。
+        """
+        try:
+            await self.send("undo terminal monitor", timeout=6.0)
+        except ConsoleError:
+            pass
 
     # -- 执行命令 -----------------------------------------------------------
 
