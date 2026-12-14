@@ -9,7 +9,8 @@ VRP 和思科的差别都在这个模块里消化掉：
   不是 ``hostname#``。
 * 关分页是 ``screen-length 0 temporary``，不是 ``terminal length 0``。
 * 输出长了会停在 ``---- More ----`` 等空格，且用退格把这行擦掉。
-* ``save`` 之类的命令会追问 ``[Y/N]``，不回答就一直挂着。
+* ``save`` 之类的命令会追问 ``[Y/N]``，不回答就一直挂着。行尾只能发 CR，
+  带 LF 的话 eNSP console 会拿这个 LF 直接把提示按默认值答掉。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import asyncio
 import contextlib
 import difflib
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -27,6 +29,23 @@ import telnetlib3
 DEFAULT_HOST = "127.0.0.1"
 # 连接空闲这么久就回收，免得占着 eNSP 的 console
 IDLE_TIMEOUT = 300.0
+
+# eNSP 的 console 桥接会把命令结尾 "\r\n" 里的 LF 当成一次独立的回车：命令刚发出，
+# 交互提示（save 的 "(y/n)[n]:"、undo 的 "[Y/N]:" 等）就被这个 LF 用默认值回答掉了，
+# confirm 参数永远不会生效（表现为 save 永远存不上）。VRP 的行编辑器接受裸 CR 作为
+# 回车，所以统一只发 CR。个别设备若不接受裸 CR，可用环境变量覆盖。
+LINE_ENDING = os.environ.get("ENSP_MCP_LINE_ENDING", "\r")
+
+# 可选：连接后关闭 console 实时日志。默认关闭。
+# terminal monitor 是 console 全局状态：同一 console 的其它会话（包括 eNSP 图形
+# 界面）都会受影响，且断开连接后仍然保留，需要手动执行 terminal monitor 或重启
+# 设备才能恢复。因此不做默认行为，只在显式设置 ENSP_MCP_SILENCE_LOGS=1 时启用。
+SILENCE_CONSOLE_LOGS = os.environ.get("ENSP_MCP_SILENCE_LOGS", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _MORE_RE = re.compile(r"-{2,}\s*More\s*-{2,}")
@@ -203,6 +222,8 @@ class Console:
         try:
             await self._authenticate(credentials, new_password, max(timeout, 20.0))
             await self.disable_paging()
+            if SILENCE_CONSOLE_LOGS:
+                await self.silence_logs()
             self.last_used = time.monotonic()
         except BaseException:
             await self.close()
@@ -222,7 +243,7 @@ class Console:
                 data = await asyncio.wait_for(self.reader.read(4096), min(0.5, max(0.001, deadline - time.monotonic())))
             except asyncio.TimeoutError:
                 if not buffer.strip() and wakeups < 3:
-                    self._write("\r\n")
+                    self._write(LINE_ENDING)
                     await self.writer.drain()
                     wakeups += 1
                 continue
@@ -278,14 +299,34 @@ class Console:
                 answers += 1
                 if answers > 16:
                     raise ConsoleError("设备登录交互次数过多，请手动检查。", "authentication_failed")
-                self._write(response + "\r\n")
+                self._write(response + LINE_ENDING)
                 await self.writer.drain()
                 buffer = ""
         raise ConsoleError("等待设备登录提示符超时。", "login_timeout")
 
     async def disable_paging(self) -> None:
-        """关掉分页，后面读长输出就不用一直喂空格了。"""
+        """关掉分页，后面读长输出就不用一直喂空格了。
+
+        console 口上 ``screen-length 0 temporary`` 会报 "must be VTY"，属正常现象，
+        长输出仍靠 ---- More ---- 自动翻页兜底。
+        """
         await self.send("screen-length 0 temporary", timeout=6.0)
+
+    async def silence_logs(self) -> None:
+        """关掉 console 实时日志，避免日志插进命令输出打断提示符识别。
+
+        VRP 的日志是异步打印的，落在提示符后面时 ``send`` 等不到"以提示符结尾"
+        会一直读到超时；``save`` 的确认提示被日志遮挡时还可能直接失败。
+
+        注意：terminal monitor 是 console 全局状态，会影响同一 console 的其它
+        会话（包括 eNSP 图形界面），断开连接后仍然保留。需要恢复时执行
+        ``terminal monitor`` 或重启设备。因此默认不调用，只有设置
+        ``ENSP_MCP_SILENCE_LOGS=1`` 时由 :meth:`open` 触发。
+        """
+        try:
+            await self.send("undo terminal monitor", timeout=6.0)
+        except ConsoleError:
+            pass
 
     # -- 执行命令 -----------------------------------------------------------
 
@@ -311,7 +352,8 @@ class Console:
         hostname = self.prompt.hostname if self.prompt else None
         async def exchange():
             nonlocal raw
-            self._write(command + "\r\n")
+            # 行尾只发 CR，见 LINE_ENDING 的说明：带 LF 会让交互提示被自动跳过。
+            self._write(command + LINE_ENDING)
             await self.writer.drain()
             handled = 0
             while True:
@@ -324,10 +366,10 @@ class Console:
                 tail = clean_output(raw)
                 unseen = clean_output(raw[handled:])
                 if _CONFIRM_RE.search(unseen):
-                    self._write(confirm + "\r\n")
+                    self._write(confirm + LINE_ENDING)
                     handled = len(raw)
                 elif command.strip().lower() == "save" and _SAVE_FILENAME_RE.search(unseen):
-                    self._write("\r\n")
+                    self._write(LINE_ENDING)
                     handled = len(raw)
                 elif _USERNAME_RE.search(tail) or _PASSWORD_RE.search(tail):
                     raise ConsoleError("会话已返回登录状态，请重新连接。", "authentication_required")
